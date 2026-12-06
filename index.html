@@ -101,6 +101,8 @@ renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.xr.enabled = true;
 renderer.xr.setReferenceSpaceType('local-floor');
+renderer.xr.setFoveation(1);            // menos pixels na periferia da visão
+renderer.xr.setFramebufferScaleFactor(1);
 $('stage').appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -144,9 +146,13 @@ function addGeometry(geometry, name) {
   mesh.scale.setScalar(TARGET_SIZE / maxDim);
   mesh.rotation.x = -Math.PI / 2;               // STL costuma ser Z-para-cima
 
+  const hitBox = new THREE.Mesh(new THREE.BoxGeometry(size.x * 1.05, size.y * 1.05, size.z * 1.05),
+    new THREE.MeshBasicMaterial({ visible: false }));
+  mesh.add(hitBox);   // herda escala e rotação da peça
+
   const root = new THREE.Group(); root.add(mesh);
-  const model = { name, mesh, root, size, tris: geometry.attributes.position.count / 3, home: null };
-  mesh.userData.model = model;
+  const model = { name, mesh, root, hitBox, size, tris: geometry.attributes.position.count / 3, home: null };
+  mesh.userData.model = model; hitBox.userData.model = model;
   models.push(model);
   layout(); scene.add(root);
   select(model); renderList();
@@ -166,11 +172,11 @@ function resetModel(m) {
   m.root.position.copy(m.home); m.root.quaternion.identity(); m.root.scale.setScalar(1);
 }
 
-function select(m) { selected = m; renderList(); }
+function select(m) { selected = m; if (!renderer.xr.isPresenting) renderList(); }
 
 function removeModel(m, keepSaved) {
   if (!keepSaved && !m.demo) lib.del(m.name);
-  scene.remove(m.root); m.mesh.geometry.dispose(); m.mesh.material.dispose();
+  scene.remove(m.root); m.mesh.geometry.dispose(); m.mesh.material.dispose(); m.hitBox.geometry.dispose();
   models.splice(models.indexOf(m), 1);
   if (selected === m) selected = models[0] || null;
   layout(); renderList();
@@ -225,7 +231,9 @@ async function loadFiles(files) {
     }
     catch (err) { statusEl.textContent = `Não consegui ler ${f.name}: ${err.message}`; return; }
   }
-  statusEl.textContent = `${stl.length} arquivo(s) carregado(s) e salvo(s) neste aparelho. ${xrMsg}`;
+  const total = models.reduce((a, m) => a + m.tris, 0);
+  statusEl.textContent = `${stl.length} arquivo(s) carregado(s) e salvo(s) neste aparelho. ${xrMsg}` +
+    (total > 1.5e6 ? ' Atenção: mais de 1,5 milhão de triângulos no total pode deixar o VR lento.' : '');
 }
 
 async function restoreLibrary() {
@@ -273,7 +281,7 @@ async function startXR(mode) {
   } catch (err) { statusEl.textContent = 'Não foi possível iniciar: ' + err.message; return; }
   const isAR = mode === 'immersive-ar';
   scene.background = isAR ? null : BG; env.visible = !isAR;
-  session.addEventListener('end', () => { session = null; scene.background = BG; env.visible = true; });
+  session.addEventListener('end', () => { session = null; scene.background = BG; env.visible = true; renderList(); });
   await renderer.xr.setSession(session);
 }
 $('btnVR').onclick = () => startXR('immersive-vr');
@@ -307,7 +315,7 @@ function hitFrom(c) {
   tmp.identity().extractRotation(c.matrixWorld);
   raycaster.ray.origin.setFromMatrixPosition(c.matrixWorld);
   raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tmp);
-  return raycaster.intersectObjects(models.map(m => m.mesh), false)[0];
+  return raycaster.intersectObjects(models.map(m => m.hitBox), false)[0];
 }
 
 function onGrab(e) {
