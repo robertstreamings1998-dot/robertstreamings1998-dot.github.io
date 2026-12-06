@@ -1,0 +1,136 @@
+name: Publicar site e gerar APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: stl-quest
+  cancel-in-progress: false
+
+env:
+  # Senha da chave de assinatura. Serve para um app pessoal instalado por sideload.
+  KS_PASS: stlquest-keystore
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    outputs:
+      package_id: ${{ steps.ids.outputs.package_id }}
+      base_url: ${{ steps.ids.outputs.base_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+
+      - name: Nome do pacote e endereço do site
+        id: ids
+        run: |
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
+          repo=$(echo "${GITHUB_REPOSITORY#*/}" | tr 'A-Z' 'a-z')
+          seg=$(echo "$owner" | sed 's/[^a-z0-9]/_/g; s/^\([0-9]\)/_\1/')
+          echo "package_id=io.github.${seg}.stlquest" >> "$GITHUB_OUTPUT"
+          if [ "$repo" = "${owner}.github.io" ]; then
+            echo "base_url=https://${owner}.github.io/" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Para o app abrir sem barra de endereço, o repositório deve se chamar ${owner}.github.io"
+            echo "base_url=https://${owner}.github.io/${repo}/" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Chave de assinatura (criada só na primeira vez)
+        run: |
+          if [ ! -f keystore/android.keystore ]; then
+            mkdir -p keystore
+            keytool -genkeypair -keystore keystore/android.keystore -alias android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=STL Quest, O=Pessoal, C=BR"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add keystore/android.keystore
+            git commit -m "Chave de assinatura do APK [skip ci]"
+            git push
+          fi
+
+      - name: Digital Asset Links (liga o APK ao site)
+        run: |
+          fp=$(keytool -list -v -keystore keystore/android.keystore -alias android -storepass "$KS_PASS" \
+               | grep -m1 'SHA256:' | awk '{print $2}')
+          mkdir -p site/.well-known
+          printf '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"%s","sha256_cert_fingerprints":["%s"]}}]\n' \
+            "${{ steps.ids.outputs.package_id }}" "$fp" > site/.well-known/assetlinks.json
+          cat site/.well-known/assetlinks.json
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+
+  deploy:
+    needs: site
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  apk:
+    needs: [site, deploy]
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: ${{ needs.site.outputs.base_url }}
+      PACKAGE_ID: ${{ needs.site.outputs.package_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+
+      - name: Ferramentas (Bubblewrap da Meta + Android build-tools)
+        run: |
+          npm ci || npm install
+          sudo ln -sfn "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/bin"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" > /dev/null
+          mkdir -p ~/.bubblewrap
+          printf '{"jdkPath":"%s","androidSdkPath":"%s"}\n' "$JAVA_HOME" "$ANDROID_HOME" > ~/.bubblewrap/config.json
+
+      - name: Esperar o site ficar no ar
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS "${BASE_URL}manifest.webmanifest" > /dev/null && exit 0
+            sleep 10
+          done
+          echo "Site não respondeu em ${BASE_URL}" && exit 1
+
+      - name: Gerar projeto Android
+        run: node tools/gen-twa.mjs "${BASE_URL}manifest.webmanifest" android "$PACKAGE_ID" "${{ github.run_number }}" keystore/android.keystore
+
+      - name: Compilar e assinar APK
+        working-directory: android
+        env:
+          BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ env.KS_PASS }}
+          BUBBLEWRAP_KEY_PASSWORD: ${{ env.KS_PASS }}
+        run: |
+          npx --no-install bubblewrap build --skipPwaValidation < /dev/null
+          cp app-release-signed.apk ../STL-Quest.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: STL-Quest-apk
+          path: STL-Quest.apk
+
+      - name: Publicar em Releases (para baixar fácil)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" STL-Quest.apk \
+            --title "STL Quest 1.0.${{ github.run_number }}" \
+            --notes "APK para instalar no Meta Quest 3 por sideload. Site: ${BASE_URL}"
