@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visualizador STL Quest</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#14171c">
+<link rel="icon" href="icons/icon-192.png">
+<style>
+/* VOICE: oficina técnica, direto e calmo
+   IDEA: mesa de luz de impressão 3D — a peça girando no centro
+   PICTURE: a cena 3D ao vivo ocupa a tela; painel à esquerda
+   COLOUR: grafite profundo, ciano de filamento, laranja de alerta
+   TYPE: Inter; LAYOUT: painel lateral sobre o canvas, empilha no celular */
+:root{color-scheme:dark;--bg:#14171c;--panel:#1d2229;--line:#2c333d;--ink:#e9edf2;--mute:#9aa6b4;--acc:#38c6e8;--hot:#ff8a3d}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif;overflow:hidden}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+#stage{position:fixed;inset:0}
+#stage canvas{display:block;width:100%;height:100%}
+#panel{position:fixed;top:16px;left:16px;width:340px;max-height:calc(100% - 32px);overflow:auto;background:color-mix(in srgb,var(--panel) 92%,transparent);border:1px solid var(--line);border-radius:14px;padding:18px;backdrop-filter:blur(8px)}
+h1{font-size:22px;line-height:1.1;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 14px;font-size:14px}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:48px;border-radius:10px;border:1px solid var(--line);background:#262d36;color:var(--ink);font:600 16px Inter,system-ui,sans-serif;cursor:pointer;margin-top:8px}
+.btn:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:#04222b}
+.btn.vr{background:var(--hot);border-color:var(--hot);color:#2a1200}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:8px}.row .btn{flex:1}
+#drop{border:2px dashed var(--line);border-radius:10px;padding:12px;text-align:center;color:var(--mute);font-size:14px;margin-top:10px}
+#drop.over{border-color:var(--acc);color:var(--ink)}
+#list{list-style:none;padding:0;margin:14px 0 0}
+#list li{border-top:1px solid var(--line);padding:10px 0;display:grid;grid-template-columns:1fr auto;gap:4px 8px;align-items:center}
+#list li.sel b{color:var(--acc)}
+#list .meta{grid-column:1/-1;color:var(--mute);font-size:13px}
+#list button{background:none;border:1px solid var(--line);color:var(--ink);border-radius:8px;min-height:36px;padding:0 10px;cursor:pointer}
+#status{font-size:13px;color:var(--mute);margin-top:10px}
+details{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+summary{cursor:pointer;font-weight:600}
+details ul{padding-left:18px;margin:8px 0 0;color:var(--mute);font-size:14px}
+details b{color:var(--ink)}
+#toggle{display:none}
+@media(max-width:600px){#panel{left:8px;right:8px;top:auto;bottom:8px;width:auto;max-height:55%}#panel.min>*:not(#toggle):not(h1){display:none}#toggle{display:block;position:absolute;right:12px;top:12px;min-height:36px;width:auto;margin:0;padding:0 12px}}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+
+<aside id="panel">
+  <button class="btn" id="toggle">Ocultar</button>
+  <h1>Visualizador STL</h1>
+  <p class="sub">Abra seus arquivos aqui e depois entre em VR ou em realidade mista no Quest 3.</p>
+
+  <input type="file" id="file" accept=".stl" multiple hidden>
+  <button class="btn primary" id="open">Abrir arquivos STL</button>
+  <div id="drop">ou arraste arquivos .stl para cá</div>
+
+  <div class="row">
+    <button class="btn vr" id="btnAR" disabled>Realidade mista</button>
+    <button class="btn vr" id="btnVR" disabled>Entrar em VR</button>
+  </div>
+  <div id="status">Verificando suporte a WebXR…</div>
+
+  <ul id="list"></ul>
+
+  <details open>
+    <summary>Controles no Quest</summary>
+    <ul>
+      <li><b>Gatilho ou grip</b> apontando para a peça: pegar e mover</li>
+      <li><b>Duas mãos</b> segurando a mesma peça: afastar ou aproximar para mudar o tamanho</li>
+      <li><b>Analógico ←→</b>: girar · <b>↑↓</b>: aumentar/diminuir</li>
+      <li><b>A / X</b>: resetar a peça · <b>B / Y</b>: alternar malha (wireframe)</li>
+      <li><b>Mãos livres</b>: aponte e faça pinça com os dedos para pegar</li>
+    </ul>
+  </details>
+  <details>
+    <summary>No computador ou celular</summary>
+    <ul><li>Arraste para girar, role para zoom, botão direito para mover a câmera.</li></ul>
+  </details>
+</aside>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { XRHandModelFactory } from 'three/addons/webxr/XRHandModelFactory.js';
+
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+const HOME = new THREE.Vector3(0, 1.2, -0.6);   // onde as peças aparecem (metros)
+const TARGET_SIZE = 0.3;                         // maior dimensão inicial: 30 cm
+const PALETTE = [0x38c6e8, 0xff8a3d, 0x9be36b, 0xe86bd6, 0xf2d14b];
+
+/* ---------- cena ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+$('stage').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const BG = new THREE.Color(0x14171c);
+scene.background = BG;
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.01, 100);
+camera.position.set(0, 1.45, 0.25);
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.target.copy(HOME); orbit.enableDamping = true; orbit.update();
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404858, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2); sun.position.set(1, 3, 2); scene.add(sun);
+const fill = new THREE.DirectionalLight(0x9fd8ff, 0.8); fill.position.set(-2, 1, -1); scene.add(fill);
+
+const env = new THREE.Group(); scene.add(env);   // escondido no modo misto
+const grid = new THREE.GridHelper(6, 30, 0x38c6e8, 0x2c333d);
+grid.material.transparent = true; grid.material.opacity = 0.5; env.add(grid);
+const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.25, 0.9, 48),
+  new THREE.MeshStandardMaterial({ color: 0x262d36, roughness: 0.8 }));
+plinth.position.set(HOME.x, 0.45, HOME.z - 0.05); env.add(plinth);
+
+/* ---------- modelos ---------- */
+const models = [];
+let selected = null;
+const loader = new STLLoader();
+
+function addGeometry(geometry, name) {
+  geometry.computeBoundingBox();
+  const size = new THREE.Vector3(); geometry.boundingBox.getSize(size);
+  const center = new THREE.Vector3(); geometry.boundingBox.getCenter(center);
+  geometry.translate(-center.x, -center.y, -center.z);
+  if (!geometry.attributes.normal) geometry.computeVertexNormals();
+
+  const color = PALETTE[models.length % PALETTE.length];
+  const mat = new THREE.MeshStandardMaterial({
+    color: geometry.hasColors ? 0xffffff : color, vertexColors: !!geometry.hasColors,
+    roughness: 0.55, metalness: 0.1, side: THREE.DoubleSide, emissive: 0x000000 });
+  const mesh = new THREE.Mesh(geometry, mat);
+  const maxDim = Math.max(size.x, size.y, size.z) || 1;
+  mesh.scale.setScalar(TARGET_SIZE / maxDim);
+  mesh.rotation.x = -Math.PI / 2;               // STL costuma ser Z-para-cima
+
+  const root = new THREE.Group(); root.add(mesh);
+  const model = { name, mesh, root, size, tris: geometry.attributes.position.count / 3, home: null };
+  mesh.userData.model = model;
+  models.push(model);
+  layout(); scene.add(root);
+  select(model); renderList();
+}
+
+function layout() {   // distribui lado a lado e guarda a posição "casa" de cada peça
+  const gap = 0.38, n = models.length;
+  models.forEach((m, i) => {
+    const p = HOME.clone(); p.x += (i - (n - 1) / 2) * gap;
+    if (!m.home || m.root.parent === scene && m.root.position.equals(m.home)) m.root.position.copy(p);
+    m.home = p;
+  });
+}
+
+function resetModel(m) {
+  scene.attach(m.root);
+  m.root.position.copy(m.home); m.root.quaternion.identity(); m.root.scale.setScalar(1);
+}
+
+function select(m) { selected = m; renderList(); }
+
+function removeModel(m) {
+  scene.remove(m.root); m.mesh.geometry.dispose(); m.mesh.material.dispose();
+  models.splice(models.indexOf(m), 1);
+  if (selected === m) selected = models[0] || null;
+  layout(); renderList();
+}
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const fmt = v => v >= 100 ? v.toFixed(0) : v.toFixed(1);
+
+function renderList() {
+  $('list').innerHTML = models.map((m, i) => `
+    <li class="${m === selected ? 'sel' : ''}">
+      <b>${esc(m.name)}</b>
+      <span><button data-a="reset" data-i="${i}">Resetar</button> <button data-a="del" data-i="${i}" aria-label="Remover">✕</button></span>
+      <span class="meta">${fmt(m.size.x)} × ${fmt(m.size.y)} × ${fmt(m.size.z)} (unidades do arquivo, normalmente mm) · ${Math.round(m.tris).toLocaleString('pt-BR')} triângulos</span>
+    </li>`).join('');
+}
+$('list').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const m = models[+b.dataset.i]; if (!m) return;
+  b.dataset.a === 'del' ? removeModel(m) : (resetModel(m), select(m));
+});
+
+async function loadFiles(files) {
+  const stl = [...files].filter(f => /\.stl$/i.test(f.name));
+  if (!stl.length) { statusEl.textContent = 'Nenhum arquivo .stl encontrado.'; return; }
+  if (models.length === 1 && models[0].demo) removeModel(models[0]);
+  for (const f of stl) {
+    statusEl.textContent = `Carregando ${f.name}…`;
+    try { addGeometry(loader.parse(await f.arrayBuffer()), f.name); }
+    catch (err) { statusEl.textContent = `Não consegui ler ${f.name}: ${err.message}`; return; }
+  }
+  statusEl.textContent = `${stl.length} arquivo(s) carregado(s). ${xrMsg}`;
+}
+
+if ('launchQueue' in window) launchQueue.setConsumer(async p => { if (p.files?.length) loadFiles(await Promise.all(p.files.map(h => h.getFile()))); });
+$('open').onclick = () => $('file').click();
+$('file').onchange = e => { loadFiles(e.target.files); e.target.value = ''; };
+const drop = $('drop');
+addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+addEventListener('dragleave', () => drop.classList.remove('over'));
+addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); loadFiles(e.dataTransfer.files); });
+$('toggle').onclick = () => { const p = $('panel'); p.classList.toggle('min'); $('toggle').textContent = p.classList.contains('min') ? 'Mostrar' : 'Ocultar'; };
+
+// peça de exemplo para testar sem arquivo
+{ const g = new THREE.TorusKnotGeometry(40, 12, 160, 24).toNonIndexed(); g.rotateX(Math.PI / 2);
+  addGeometry(g, 'Exemplo (nó toroidal)'); models[0].demo = true; }
+
+/* ---------- WebXR ---------- */
+let xrMsg = '';
+async function setupXR() {
+  if (!navigator.xr) { xrMsg = 'WebXR indisponível neste navegador — abra no navegador do Quest 3.'; statusEl.textContent = xrMsg; return; }
+  const [vr, ar] = await Promise.all(['immersive-vr', 'immersive-ar'].map(m => navigator.xr.isSessionSupported(m).catch(() => false)));
+  $('btnVR').disabled = !vr; $('btnAR').disabled = !ar;
+  xrMsg = vr || ar ? 'Pronto para VR.' : 'Este dispositivo não suporta VR imersivo (ou a página está dentro de um frame que bloqueia WebXR).';
+  statusEl.textContent = xrMsg;
+}
+setupXR();
+// modo app (PWA): funciona offline depois da primeira abertura
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+let session = null;
+async function startXR(mode) {
+  if (session) { session.end(); return; }
+  try {
+    session = await navigator.xr.requestSession(mode, { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] });
+  } catch (err) { statusEl.textContent = 'Não foi possível iniciar: ' + err.message; return; }
+  const isAR = mode === 'immersive-ar';
+  scene.background = isAR ? null : BG; env.visible = !isAR;
+  session.addEventListener('end', () => { session = null; scene.background = BG; env.visible = true; });
+  await renderer.xr.setSession(session);
+}
+$('btnVR').onclick = () => startXR('immersive-vr');
+$('btnAR').onclick = () => startXR('immersive-ar');
+
+/* ---------- controles e mãos ---------- */
+const handFactory = new XRHandModelFactory();
+const raycaster = new THREE.Raycaster();
+const tmp = new THREE.Matrix4();
+const controllers = [];
+const grabs = new Map();      // controle -> modelo
+let twoHand = null;
+
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]),
+    new THREE.LineBasicMaterial({ color: 0x38c6e8, transparent: true, opacity: 0.8 }));
+  line.scale.z = 2; c.add(line); c.userData.line = line; c.userData.prev = [];
+  c.addEventListener('connected', e => { c.userData.src = e.data; });
+  c.addEventListener('disconnected', () => { c.userData.src = null; });
+  for (const [s, f] of [['selectstart', onGrab], ['squeezestart', onGrab], ['selectend', onRelease], ['squeezeend', onRelease]]) c.addEventListener(s, f);
+  scene.add(c); controllers.push(c);
+
+  const grip = renderer.xr.getControllerGrip(i);   // controle simples desenhado localmente
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.02, 0.1, 16), new THREE.MeshStandardMaterial({ color: 0x3a434f }));
+  body.rotation.x = Math.PI / 2.6; grip.add(body); scene.add(grip);
+  const hand = renderer.xr.getHand(i); hand.add(handFactory.createHandModel(hand, 'spheres')); scene.add(hand);
+}
+
+function hitFrom(c) {
+  tmp.identity().extractRotation(c.matrixWorld);
+  raycaster.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tmp);
+  return raycaster.intersectObjects(models.map(m => m.mesh), false)[0];
+}
+
+function onGrab(e) {
+  const c = e.target; if (grabs.has(c)) return;
+  const hit = hitFrom(c); if (!hit) return;
+  const m = hit.object.userData.model;
+  const other = [...grabs].find(([k, v]) => v === m);
+  grabs.set(c, m); select(m);
+  if (other) { twoHand = { m, a: other[0], b: c, d0: dist(other[0], c), s0: m.root.scale.x }; return; }
+  c.attach(m.root); pulse(c);
+}
+
+function onRelease(e) {
+  const c = e.target, m = grabs.get(c); if (!m) return;
+  grabs.delete(c);
+  if (twoHand && twoHand.m === m) twoHand = null;
+  if (m.root.parent === c) {
+    const other = [...grabs].find(([k, v]) => v === m);
+    other ? other[0].attach(m.root) : scene.attach(m.root);
+  }
+}
+
+const pa = new THREE.Vector3(), pb = new THREE.Vector3();
+function dist(a, b) { a.getWorldPosition(pa); b.getWorldPosition(pb); return pa.distanceTo(pb); }
+function pulse(c) { c.userData.src?.gamepad?.hapticActuators?.[0]?.pulse?.(0.4, 40); }
+
+let hovered = null;
+function setHover(m) {
+  if (hovered === m) return;
+  if (hovered) hovered.mesh.material.emissive.setHex(0x000000);
+  hovered = m; if (m) m.mesh.material.emissive.setHex(0x1a3a44);
+}
+
+function xrUpdate(dt) {
+  let hov = null;
+  for (const c of controllers) {
+    const hit = hitFrom(c);
+    c.userData.line.scale.z = hit ? hit.distance : 2;
+    if (hit && !hov) hov = hit.object.userData.model;
+
+    const gp = c.userData.src?.gamepad; if (!gp) continue;
+    const target = grabs.get(c) || selected; if (!target) continue;
+    const [x = 0, y = 0] = [gp.axes[2], gp.axes[3]];
+    if (Math.abs(x) > 0.15) target.root.rotateY(-x * dt * 2.2);
+    if (Math.abs(y) > 0.15) target.root.scale.multiplyScalar(1 - y * dt * 1.2);
+    clampScale(target);
+    const prev = c.userData.prev, b = gp.buttons;
+    if (b[4]?.pressed && !prev[4]) resetModel(target);
+    if (b[5]?.pressed && !prev[5]) target.mesh.material.wireframe = !target.mesh.material.wireframe;
+    c.userData.prev = b.map(v => v.pressed);
+  }
+  setHover(hov);
+  if (twoHand) { twoHand.m.root.scale.setScalar(twoHand.s0 * dist(twoHand.a, twoHand.b) / twoHand.d0); clampScale(twoHand.m); }
+}
+function clampScale(m) { const s = THREE.MathUtils.clamp(m.root.scale.x, 0.05, 20); m.root.scale.setScalar(s); }
+
+/* ---------- loop ---------- */
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (renderer.xr.isPresenting) xrUpdate(dt);
+  else { orbit.update(); if (models.length === 1 && models[0].demo) models[0].root.rotateY(dt * 0.4); }
+  renderer.render(scene, camera);
+});
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+</script>
+</body>
+</html>
